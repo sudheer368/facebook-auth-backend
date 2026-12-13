@@ -23,52 +23,36 @@ function log(message) {
 }
 
 // ---------------- CONFIGS ----------------
-// ⚠️ accessToken is NOT stored here. It rotates every ~2 days, so it's
-// fetched dynamically from the settings API via getAccessToken().
 const SETTINGS_BASE = "https://settingsapi-5xky4wiyxa-uc.a.run.app/get-settings";
 
-// Source of truth for Facebook apps — replaces the old manual list.
 const APPS_LIST_URL =
   "https://us-central1-interior-2f3d9.cloudfunctions.net/facebookappslist/api/facebookapps";
 
 // Dynamically loaded from APPS_LIST_URL.
 let facebookApps = [];
 
-// How often to re-fetch the apps list from the API (picks up new apps / removed apps).
-const APP_LIST_REFRESH_MS = 5 * 60 * 1000; // 5 minutes
+// Per-company live status: companyId -> { live, lastCheck, error }
+const liveStatus = new Map();
 
-// ---------------- ACCESS TOKEN CACHE (rotates every ~2 days) ----------------
-const TOKEN_TTL_MS = 6 * 60 * 60 * 1000;         // 6 h  → fresher than 2-day rotation
-const REFRESH_INTERVAL_MS = 12 * 60 * 60 * 1000; // proactive refresh every 12 h
-const tokenCache = new Map();      // companyId -> { token, fetchedAt }
-const inFlightTokens = new Map();  // companyId -> Promise (dedup concurrent fetches)
+const APP_LIST_REFRESH_MS = 5 * 60 * 1000; // 5 min
 
-// Extracts the Facebook access token from any response shape.
-// Handles: { accessToken }, { data: { accessToken } }, nested, and EAA... prefix.
+// ---------------- ACCESS TOKEN CACHE ----------------
+const TOKEN_TTL_MS = 6 * 60 * 60 * 1000;
+const REFRESH_INTERVAL_MS = 12 * 60 * 60 * 1000;
+const tokenCache = new Map();
+const inFlightTokens = new Map();
+
 function extractAccessToken(payload) {
   if (!payload) return null;
 
   const KEYS = [
-    "accessToken",
-    "access_token",
-    "facebookAccessToken",
-    "facebook_access_token",
-    "fbAccessToken",
-    "fb_access_token",
-    "userAccessToken",
-    "user_access_token",
+    "accessToken", "access_token", "facebookAccessToken", "facebook_access_token",
+    "fbAccessToken", "fb_access_token", "userAccessToken", "user_access_token",
   ];
 
-  // 1) common top-level / wrapper paths
   const candidates = [
-    payload,
-    payload.data,
-    payload.settings,
-    payload.app,
-    payload.facebook,
-    payload.data?.settings,
-    payload.data?.app,
-    payload.data?.facebook,
+    payload, payload.data, payload.settings, payload.app, payload.facebook,
+    payload.data?.settings, payload.data?.app, payload.data?.facebook,
     payload.data?.account,
     Array.isArray(payload.data) ? payload.data[0] : null,
   ];
@@ -80,7 +64,6 @@ function extractAccessToken(payload) {
     }
   }
 
-  // 2) recursive search for a KEYS match
   const MAX_DEPTH = 6;
   function walk(node, depth) {
     if (!node || depth > MAX_DEPTH || typeof node !== "object") return null;
@@ -106,7 +89,6 @@ function extractAccessToken(payload) {
   const byKey = walk(payload, 0);
   if (byKey) return byKey;
 
-  // 3) last resort: any string starting with "EAA" (FB token prefix)
   function walkEAA(node, depth) {
     if (!node || depth > MAX_DEPTH) return null;
     if (typeof node === "string") {
@@ -121,6 +103,14 @@ function extractAccessToken(payload) {
     return null;
   }
   return walkEAA(payload, 0);
+}
+
+function markLive(companyId, live, errorMsg = null) {
+  liveStatus.set(companyId, {
+    live,
+    lastCheck: new Date().toISOString(),
+    error: errorMsg,
+  });
 }
 
 async function fetchAccessTokenFromSettings(companyId) {
@@ -159,6 +149,7 @@ async function getAccessToken(companyId, { forceRefresh = false } = {}) {
   const promise = (async () => {
     const token = await fetchAccessTokenFromSettings(companyId);
     tokenCache.set(companyId, { token, fetchedAt: Date.now() });
+    markLive(companyId, true, null);
     log(`🔑 Access token cached for company ${companyId}`);
     return token;
   })();
@@ -166,6 +157,11 @@ async function getAccessToken(companyId, { forceRefresh = false } = {}) {
   inFlightTokens.set(companyId, promise);
   try {
     return await promise;
+  } catch (err) {
+    // 404 = company has no settings registered — treat as "offline", not fatal
+    const notFound = err.response && err.response.status === 404;
+    markLive(companyId, false, notFound ? "no settings found (404)" : err.message);
+    throw err;
   } finally {
     inFlightTokens.delete(companyId);
   }
@@ -182,8 +178,6 @@ function isAppActive(raw) {
   if (raw.true === false) return false;
   if (raw.enabled === false) return false;
   if (raw.active === false) return false;
-  // If you ONLY want apps flagged with `true: true`, uncomment:
-  // return raw.true === true;
   return true;
 }
 
@@ -217,11 +211,10 @@ async function fetchFacebookAppsFromApi() {
   return list
     .filter(isAppActive)
     .map(normalizeApp)
-    // name is required for the webhook URL, companyid is required for token lookup
     .filter((a) => a.name && a.companyid);
 }
 
-async function refreshAppList() {
+async function refreshAppList({ announce = true } = {}) {
   try {
     const apps = await fetchFacebookAppsFromApi();
     if (!apps.length) {
@@ -237,6 +230,7 @@ async function refreshAppList() {
       `📋 Loaded ${facebookApps.length} Facebook app(s) from API` +
         (added.length ? ` (new: ${added.join(", ")})` : "")
     );
+    if (announce) printLiveSummary("📊 Apps status");
     return facebookApps;
   } catch (err) {
     log(`❌ Failed to fetch apps list: ${err.message}`);
@@ -245,15 +239,45 @@ async function refreshAppList() {
   }
 }
 
+// Try to pre-warm token for every app — also determines live/offline.
 async function prewarmTokens() {
   for (const app of facebookApps) {
     try {
       await getAccessToken(app.companyid);
-      log(`🔑 Token pre-warmed for ${app.name}`);
+      log(`✅ ${app.name} is live (company ${app.companyid})`);
     } catch (err) {
-      console.error(`❌ Startup token fetch failed for ${app.name}:`, err.message);
+      const notFound = err.response && err.response.status === 404;
+      if (notFound) {
+        log(`⚠️ ${app.name} is OFFLINE — no settings found for company ${app.companyid}`);
+      } else {
+        log(`⚠️ ${app.name} is OFFLINE — token fetch failed: ${err.message}`);
+      }
     }
   }
+  printLiveSummary("📊 Apps status");
+}
+
+// Human-readable live/offline summary printed to console.
+function printLiveSummary(title) {
+  const total = facebookApps.length;
+  let live = 0;
+  for (const a of facebookApps) {
+    const s = liveStatus.get(a.companyid);
+    if (s && s.live) live++;
+  }
+  const offline = total - live;
+
+  console.log(`\n${title}: ${total} total — ${live} live ✅, ${offline} offline ⚠️`);
+  for (const a of facebookApps) {
+    const s = liveStatus.get(a.companyid);
+    if (s && s.live) {
+      console.log(`   ✅ ${a.name.padEnd(16)} (company ${a.companyid})`);
+    } else {
+      const reason = (s && s.error) || "not checked yet";
+      console.log(`   ⚠️  ${a.name.padEnd(16)} (company ${a.companyid}) — ${reason}`);
+    }
+  }
+  console.log("");
 }
 
 async function refreshAllTokens() {
@@ -265,6 +289,7 @@ async function refreshAllTokens() {
       log(`⚠️ Background token refresh failed for ${app.name}: ${err.message}`);
     }
   }
+  printLiveSummary("📊 Apps status");
 }
 
 // ---------------- HELPER: Get field with or without trailing ? ----------------
@@ -288,9 +313,7 @@ async function fetchWithRetry(url, retries = 2) {
       });
       return res.data;
     } catch (e) {
-      if (e.response && e.response.status === 401) {
-        throw e; // bubble up so caller can refresh token
-      }
+      if (e.response && e.response.status === 401) throw e;
       if (i === retries) {
         console.error(`❌ Fetch failed after ${retries + 1} attempts:`, e.message);
         if (e.response) {
@@ -303,6 +326,26 @@ async function fetchWithRetry(url, retries = 2) {
       await new Promise((r) => setTimeout(r, 1000 * (i + 1)));
     }
   }
+}
+
+// POST with retry (handles transient ETIMEDOUT / ENETUNREACH on Render)
+async function postWithRetry(url, body, options = {}, retries = 3) {
+  let lastErr;
+  for (let i = 0; i <= retries; i++) {
+    try {
+      return await axios.post(url, body, { ...options, timeout: options.timeout || 15000 });
+    } catch (e) {
+      lastErr = e;
+      // Don't retry on 4xx — only on network errors or 5xx
+      const status = e.response && e.response.status;
+      if (status && status >= 400 && status < 500) throw e;
+      if (i < retries) {
+        console.log(`🔄 Retry ${i + 1}/${retries} for POST ${url.substring(0, 100)}... (${e.message})`);
+        await new Promise((r) => setTimeout(r, 1500 * (i + 1)));
+      }
+    }
+  }
+  throw lastErr;
 }
 
 async function enrichLeadData(leadId, token) {
@@ -411,10 +454,12 @@ async function sendNotification(appName, leadDetails = null, companyId) {
   console.log(`[${appName}] 📤 Sending notification payload:`, JSON.stringify(payload, null, 2));
 
   try {
-    const response = await axios.post(notificationUrl, payload, {
-      headers: { "Content-Type": "application/json" },
-      timeout: 10000,
-    });
+    const response = await postWithRetry(
+      notificationUrl,
+      payload,
+      { headers: { "Content-Type": "application/json" }, timeout: 10000 },
+      2
+    );
     console.log(`[${appName}] ✅ Notification sent successfully`);
     console.log(`[${appName}] Notification response:`, JSON.stringify(response.data, null, 2));
     log(`[${appName}] ✅ Notification sent`);
@@ -474,7 +519,7 @@ async function triggerVoiceCall(phoneNumber, leadData, companyId, leadId) {
         form_name: leadData.formName || "",
       },
     };
-    const voiceResponse = await axios.post(
+    const voiceResponse = await postWithRetry(
       "https://voice-agent.edesy.in/api/v1/calls/",
       voicePayload,
       {
@@ -484,7 +529,8 @@ async function triggerVoiceCall(phoneNumber, leadData, companyId, leadId) {
             "Bearer vp_live_c80f78081f8cc718882a0626e04fc81e503798e8a150dc5d4979b6dfcc054f65",
         },
         timeout: 15000,
-      }
+      },
+      2
     );
     console.log(`[Voice] ✅ Voice call created successfully for ${phoneNumber}`);
     console.log(`[Voice] Response:`, JSON.stringify(voiceResponse.data, null, 2));
@@ -539,7 +585,7 @@ app.post("/webhook/:appName", async (req, res) => {
   console.log(`[${appConfig.name}] 📩 Webhook POST received`);
   console.log(`[${appConfig.name}] Request body preview:`, JSON.stringify(req.body, null, 2));
 
-  res.sendStatus(200); // ack Facebook immediately
+  res.sendStatus(200);
 
   let mappedFields = null;
 
@@ -576,21 +622,21 @@ app.post("/webhook/:appName", async (req, res) => {
     const spaceType = getField(
       fields,
       "what_type_of_space_do_you_need_interior_for_",
-      "what_type_of_space_do_you_need_interior_for_?",
+      "what_type_of_space_do_you_need_interiors_for_",
       "space_type",
       "spaceType"
     );
     const timeline = getField(
       fields,
       "when_are_you_planning_to_start_the_work_",
-      "when_are_you_planning_to_start_the_work_?",
+      "how_soon_are_you_planning_your_home_interiors_",
       "timeline",
       "start_time"
     );
     const budget = getField(
       fields,
       "what_is_your_estimated_budget_for_interiors_",
-      "what_is_your_estimated_budget_for_interiors_?",
+      "what_is_your_approximate_budget_",
       "budget",
       "estimated_budget"
     );
@@ -652,10 +698,12 @@ app.post("/webhook/:appName", async (req, res) => {
       "https://us-central1-kiran-interior-b7e9c.cloudfunctions.net/interiorhubleads/leads";
 
     try {
-      const response = await axios.post(apiUrl, payload, {
-        headers: { "Content-Type": "application/json" },
-        timeout: 15000,
-      });
+      const response = await postWithRetry(
+        apiUrl,
+        payload,
+        { headers: { "Content-Type": "application/json" }, timeout: 15000 },
+        3
+      );
       const responseData = response.data;
       log(`[${appConfig.name}] ✅ Lead saved: ${responseData?.id || "success"}`);
       console.log(`[${appConfig.name}] API Response:`, JSON.stringify(responseData, null, 2));
@@ -714,24 +762,86 @@ app.post("/webhook/:appName", async (req, res) => {
 
 // ---------------- HEALTH CHECK ----------------
 app.get("/health", (req, res) => {
+  let live = 0, offline = 0;
+  const apps = facebookApps.map((a) => {
+    const s = liveStatus.get(a.companyid) || {};
+    if (s.live) live++; else offline++;
+    const c = tokenCache.get(a.companyid);
+    return {
+      name: a.name,
+      companyid: a.companyid,
+      live: !!s.live,
+      lastCheck: s.lastCheck || null,
+      error: s.error || null,
+      hasToken: !!c,
+      tokenAgeMs: c ? Date.now() - c.fetchedAt : null,
+    };
+  });
+
   res.status(200).json({
-    status: "healthy",
-    apps: facebookApps.map((a) => a.name),
-    tokenCache: facebookApps.map((a) => {
-      const c = tokenCache.get(a.companyid);
-      return { app: a.name, hasToken: !!c, ageMs: c ? Date.now() - c.fetchedAt : null };
-    }),
+    status: live > 0 ? "healthy" : "degraded",
+    total: facebookApps.length,
+    live,
+    offline,
+    apps,
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),
+  });
+});
+
+// Compact human-readable status
+app.get("/status", (req, res) => {
+  const lines = [];
+  let live = 0, offline = 0;
+  for (const a of facebookApps) {
+    const s = liveStatus.get(a.companyid) || {};
+    if (s.live) {
+      live++;
+      lines.push(`✅ ${a.name} (company ${a.companyid})`);
+    } else {
+      offline++;
+      lines.push(`⚠️  ${a.name} (company ${a.companyid}) — ${s.error || "not checked yet"}`);
+    }
+  }
+  res
+    .status(200)
+    .type("text/plain")
+    .send(
+      `Facebook Webhook — ${facebookApps.length} app(s): ${live} live, ${offline} offline\n\n` +
+        lines.join("\n") +
+        `\n\nChecked at: ${new Date().toISOString()}\n`
+    );
+});
+
+// Detailed per-app JSON
+app.get("/apps", (req, res) => {
+  res.status(200).json({
+    count: facebookApps.length,
+    apps: facebookApps.map((a) => {
+      const s = liveStatus.get(a.companyid) || {};
+      return {
+        name: a.name,
+        appId: a.appId,
+        companyid: a.companyid,
+        numberId: a.numberId,
+        live: !!s.live,
+        lastCheck: s.lastCheck || null,
+        error: s.error || null,
+        webhookUrl: `/webhook/${a.name}`,
+      };
+    }),
+    timestamp: new Date().toISOString(),
   });
 });
 
 app.get("/", (req, res) => {
   res.status(200).json({
     message: "Facebook Webhook Server is running",
-    version: "1.5.0",
+    version: "1.6.0",
     endpoints: {
       health: "/health",
+      status: "/status",
+      apps: "/apps",
       webhooks: "/webhook/:appName (dynamic — apps loaded from API)",
       appsListSource: APPS_LIST_URL,
     },
@@ -751,7 +861,9 @@ const server = app.listen(PORT, () => {
   console.log(`\n========================================`);
   console.log(`🚀 Server running on port ${PORT}`);
   console.log(`📋 Webhook route: /webhook/:appName (dynamic)`);
-  console.log(`✅ Health: /health`);
+  console.log(`✅ Health:  /health`);
+  console.log(`📊 Status:  /status  (live/offline summary)`);
+  console.log(`📥 Apps:    /apps    (per-app detail)`);
   console.log(`📥 Apps list auto-loads from ${APPS_LIST_URL}`);
   console.log(`🔑 Access token auto-refreshes from settings API`);
   console.log(`========================================\n`);
@@ -759,9 +871,8 @@ const server = app.listen(PORT, () => {
 
 // ---------------- BOOT SEQUENCE ----------------
 (async () => {
-  // Initial app list load with retries
   for (let attempt = 1; attempt <= 3; attempt++) {
-    const apps = await refreshAppList();
+    const apps = await refreshAppList({ announce: false });
     if (apps.length > 0) break;
     if (attempt < 3) {
       log(`🔄 Retrying apps list fetch (${attempt}/3)...`);
@@ -775,17 +886,9 @@ const server = app.listen(PORT, () => {
 
   await prewarmTokens();
 
-  // Periodic apps-list refresh (picks up newly added apps automatically)
-  setInterval(() => {
-    refreshAppList().catch(() => {});
-  }, APP_LIST_REFRESH_MS).unref();
+  setInterval(() => refreshAppList().catch(() => {}), APP_LIST_REFRESH_MS).unref();
+  setInterval(() => refreshAllTokens().catch(() => {}), REFRESH_INTERVAL_MS).unref();
 
-  // Periodic token refresh
-  setInterval(() => {
-    refreshAllTokens().catch(() => {});
-  }, REFRESH_INTERVAL_MS).unref();
-
-  // If still empty, keep retrying every 60s until we get apps
   if (facebookApps.length === 0) {
     const retry = setInterval(async () => {
       const apps = await refreshAppList();
