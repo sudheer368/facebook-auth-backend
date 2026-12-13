@@ -23,19 +23,43 @@ function log(message) {
 }
 
 // ---------------- FACEBOOK APP CONFIGS ----------------
-const facebookApps = [
-  {
-    appId: "2137991523804159",
-    appSecret: "47e656ca32cb844b2da697c7b7176691",
-    accessToken:
-      "EAAeYffFPIZC8BTFlA41Gc0ZCsbvxIiIQq9PwNZADcbTI21CDZBhYcWchuIIIYaYwoWkBcj16ZBeQZBui6EoKWZBZBKybmik9madAU8vcpfVlZCB3CnG3dGkAZCI0PXHuPMvZAi7j2NHKGiPgEaYYmlNWIs9tbsHd6dLfMyf7TFFPSReTrRLpCCbkZA82czydsyG3Y27hg4tc9FBIVt6U",
-    verifyToken: "Chinni@143",
-    name: "sudheer_demo",
-    numberId: "8",
-    companyid: "XxzeBoDcqsaB0gApMfySELG6c5a2",
-  },
-];
 
+const SETTINGS_API_URL = "https://settingsapi-5xky4wiyxa-uc.a.run.app/get-settings/XxzeBoDcqsaB0gApMfySELG6c5a2";
+
+async function fetchFacebookApps() {
+  try {
+    const res = await axios.get(SETTINGS_API_URL, { timeout: 10000 });
+    const body = res.data;
+    // Normalize various possible shapes
+    let apps = [];
+    if (Array.isArray(body)) apps = body;
+    else if (Array.isArray(body?.facebookApps)) apps = body.facebookApps;
+    else if (Array.isArray(body?.apps)) apps = body.apps;
+    else if (Array.isArray(body?.data?.facebookApps)) apps = body.data.facebookApps;
+    else if (Array.isArray(body?.data?.apps)) apps = body.data.apps;
+    else if (Array.isArray(body?.data)) apps = body.data;
+    else if (Array.isArray(body?.settings?.facebookApps)) apps = body.settings.facebookApps;
+
+    return apps.map(normalizeApp).filter(a => a.name && a.verifyToken);
+  } catch (err) {
+    console.error("Failed to fetch facebook settings:", err.message);
+    return [];
+  }
+}
+
+function normalizeApp(raw) {
+  return {
+    appId: raw.appId || raw.app_id || "",
+    appSecret: raw.appSecret || raw.app_secret || "",
+    accessToken: raw.accessToken || raw.access_token || raw.token || "",
+    verifyToken: raw.verifyToken || raw.verify_token || "",
+    name: raw.name || raw.appName || raw.app_name || "",
+    numberId: raw.numberId || raw.number_id || "",
+    companyid: raw.companyid || raw.companyId || raw.company_id || "",
+  };
+}
+
+const facebookApps = await fetchFacebookApps();
 console.log(`📋 Loaded ${facebookApps.length} Facebook app(s)`);
 
 // ---------------- HELPER: Get field with or without trailing ? ----------------
