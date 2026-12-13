@@ -23,8 +23,8 @@ function log(message) {
 }
 
 // ---------------- FACEBOOK APP CONFIGS ----------------
-// ⚠️ NOTE: accessToken is NOT stored here. Facebook rotates it every ~2 days,
-// so it is fetched dynamically from the settings API via getAccessToken().
+// ⚠️ accessToken is NOT stored here. It rotates every ~2 days, so it's
+// fetched dynamically from the settings API via getAccessToken().
 const SETTINGS_BASE = "https://settingsapi-5xky4wiyxa-uc.a.run.app/get-settings";
 
 const facebookApps = [
@@ -41,13 +41,90 @@ const facebookApps = [
 console.log(`📋 Loaded ${facebookApps.length} Facebook app(s)`);
 
 // ---------------- ACCESS TOKEN CACHE (rotates every ~2 days) ----------------
-// - Cache TTL: 6 h  → always fresher than the 2-day rotation
-// - Proactive refresh: every 12 h
-// - On HTTP 401 from Graph API: force-refresh and retry once
-const TOKEN_TTL_MS = 6 * 60 * 60 * 1000;
-const REFRESH_INTERVAL_MS = 12 * 60 * 60 * 1000;
-const tokenCache = new Map();   // companyId -> { token, fetchedAt }
-const inFlightTokens = new Map(); // companyId -> Promise (dedup concurrent fetches)
+const TOKEN_TTL_MS = 6 * 60 * 60 * 1000;        // 6 h  → fresher than 2-day rotation
+const REFRESH_INTERVAL_MS = 12 * 60 * 60 * 1000; // proactive refresh every 12 h
+const tokenCache = new Map();      // companyId -> { token, fetchedAt }
+const inFlightTokens = new Map();  // companyId -> Promise (dedup concurrent fetches)
+
+// Extracts the Facebook access token from any response shape.
+// Handles: { accessToken }, { data: { accessToken } }, nested, and EAA... prefix.
+function extractAccessToken(payload) {
+  if (!payload) return null;
+
+  const KEYS = [
+    "accessToken",
+    "access_token",
+    "facebookAccessToken",
+    "facebook_access_token",
+    "fbAccessToken",
+    "fb_access_token",
+    "userAccessToken",
+    "user_access_token",
+  ];
+
+  // 1) common top-level / wrapper paths
+  const candidates = [
+    payload,
+    payload.data,
+    payload.settings,
+    payload.app,
+    payload.facebook,
+    payload.data?.settings,
+    payload.data?.app,
+    payload.data?.facebook,
+    payload.data?.account,
+    Array.isArray(payload.data) ? payload.data[0] : null,
+  ];
+
+  for (const c of candidates) {
+    if (!c || typeof c !== "object") continue;
+    for (const k of KEYS) {
+      if (typeof c[k] === "string" && c[k].length > 10) return c[k];
+    }
+  }
+
+  // 2) recursive search for a KEYS match
+  const MAX_DEPTH = 6;
+  function walk(node, depth) {
+    if (!node || depth > MAX_DEPTH || typeof node !== "object") return null;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const r = walk(item, depth + 1);
+        if (r) return r;
+      }
+      return null;
+    }
+    for (const k of KEYS) {
+      if (typeof node[k] === "string" && node[k].length > 10) return node[k];
+    }
+    for (const k of Object.keys(node)) {
+      const v = node[k];
+      if (v && typeof v === "object") {
+        const r = walk(v, depth + 1);
+        if (r) return r;
+      }
+    }
+    return null;
+  }
+  const byKey = walk(payload, 0);
+  if (byKey) return byKey;
+
+  // 3) last resort: any string starting with "EAA" (FB token prefix)
+  function walkEAA(node, depth) {
+    if (!node || depth > MAX_DEPTH) return null;
+    if (typeof node === "string") {
+      return /^EAA[A-Za-z0-9_-]{20,}$/.test(node) ? node : null;
+    }
+    if (typeof node === "object") {
+      for (const k of Object.keys(node)) {
+        const r = walkEAA(node[k], depth + 1);
+        if (r) return r;
+      }
+    }
+    return null;
+  }
+  return walkEAA(payload, 0);
+}
 
 async function fetchAccessTokenFromSettings(companyId) {
   const url = `${SETTINGS_BASE}/${companyId}`;
@@ -58,23 +135,15 @@ async function fetchAccessTokenFromSettings(companyId) {
     headers: { Accept: "application/json" },
   });
 
-  const data = res.data || {};
-
-  // Support multiple possible response shapes — adjust if your API differs
-  const token =
-    data.accessToken ||
-    data.access_token ||
-    data.facebookAccessToken ||
-    data.facebook_access_token ||
-    data.facebook?.accessToken ||
-    data.facebook?.access_token ||
-    (Array.isArray(data.apps) ? data.apps[0]?.accessToken : null) ||
-    (Array.isArray(data.apps) ? data.apps[0]?.access_token : null);
+  const body = res.data || {};
+  const token = extractAccessToken(body);
 
   if (!token) {
+    // Print just enough to debug the next time — without dumping the whole blob
+    const preview = JSON.stringify(body, null, 2);
     throw new Error(
       `No accessToken found in settings response for company ${companyId}. ` +
-      `Keys received: ${Object.keys(data).join(", ")}`
+      `Response preview:\n${preview.length > 2000 ? preview.slice(0, 2000) + "\n...(truncated)" : preview}`
     );
   }
 
@@ -87,7 +156,6 @@ async function getAccessToken(companyId, { forceRefresh = false } = {}) {
     return cached.token;
   }
 
-  // Dedup concurrent fetches for the same company
   if (!forceRefresh && inFlightTokens.has(companyId)) {
     return inFlightTokens.get(companyId);
   }
@@ -155,9 +223,8 @@ async function fetchWithRetry(url, retries = 2) {
       });
       return res.data;
     } catch (e) {
-      // Do NOT retry auth errors — bubble up so caller can refresh token
       if (e.response && e.response.status === 401) {
-        throw e;
+        throw e; // bubble up so caller can refresh token
       }
       if (i === retries) {
         console.error(`❌ Fetch failed after ${retries + 1} attempts:`, e.message);
@@ -187,10 +254,7 @@ async function enrichLeadData(leadId, token) {
 
     console.log(`[enrichLeadData] Successfully fetched lead: ${lead.id}`);
 
-    let adName = null;
-    let adsetName = null;
-    let campaignName = null;
-    let formName = null;
+    let adName = null, adsetName = null, campaignName = null, formName = null;
 
     if (lead.form_id) {
       try {
@@ -203,7 +267,6 @@ async function enrichLeadData(leadId, token) {
         console.error(`[enrichLeadData] Error fetching form: ${err.message}`);
       }
     }
-
     if (lead.ad_id) {
       try {
         const ad = await fetchWithRetry(
@@ -215,7 +278,6 @@ async function enrichLeadData(leadId, token) {
         console.error(`[enrichLeadData] Error fetching ad: ${err.message}`);
       }
     }
-
     if (lead.adset_id) {
       try {
         const adset = await fetchWithRetry(
@@ -227,7 +289,6 @@ async function enrichLeadData(leadId, token) {
         console.error(`[enrichLeadData] Error fetching adset: ${err.message}`);
       }
     }
-
     if (lead.campaign_id) {
       try {
         const campaign = await fetchWithRetry(
@@ -240,18 +301,9 @@ async function enrichLeadData(leadId, token) {
       }
     }
 
-    return {
-      ...lead,
-      adName,
-      adsetName,
-      campaignName,
-      formName,
-    };
+    return { ...lead, adName, adsetName, campaignName, formName };
   } catch (error) {
-    // Bubble up auth errors so the caller can refresh the token and retry
-    if (error.response && error.response.status === 401) {
-      throw error;
-    }
+    if (error.response && error.response.status === 401) throw error;
     console.error(`[enrichLeadData] Critical error for lead ${leadId}:`, error.message);
     if (error.response) {
       console.error(`Facebook API Status: ${error.response.status}`);
@@ -261,7 +313,6 @@ async function enrichLeadData(leadId, token) {
   }
 }
 
-// Fetch lead with automatic token refresh on 401
 async function enrichLeadWithTokenRefresh(leadId, appConfig) {
   let token = await getAccessToken(appConfig.companyid);
   try {
@@ -282,8 +333,8 @@ async function sendNotification(appName, leadDetails = null, companyId) {
     "https://us-central1-kiran-interior-b7e9c.cloudfunctions.net/Interiorleadsnotification/send-notification";
 
   const finalCompanyId = companyId || process.env.COMPANY_ID || "XxzeBoDcqsaB0gApMfySELG6c5a2";
-
   const leadName = leadDetails?.name || leadDetails?.fullName || "";
+
   const payload = {
     companyId: finalCompanyId,
     title: `📢 📢 New Lead from ${appName} ${leadName}`.trim(),
@@ -299,7 +350,6 @@ async function sendNotification(appName, leadDetails = null, companyId) {
       headers: { "Content-Type": "application/json" },
       timeout: 10000,
     });
-
     console.log(`[${appName}] ✅ Notification sent successfully`);
     console.log(`[${appName}] Notification response:`, JSON.stringify(response.data, null, 2));
     log(`[${appName}] ✅ Notification sent`);
@@ -321,7 +371,6 @@ async function callNow(numberId, appName, companyId) {
     log(`[${appName}] ⚠️ No valid numberId provided, skipping call`);
     return;
   }
-
   try {
     const callUrl = `${SETTINGS_BASE}/${companyId}/${numberId}`;
     const response = await axios.get(callUrl, { timeout: 10000 });
@@ -339,12 +388,10 @@ async function triggerVoiceCall(phoneNumber, leadData, companyId, leadId) {
     console.log(`[Voice] ⚠️ No phone number provided, skipping voice call`);
     return;
   }
-
   try {
     console.log(`[Voice] 📞 Initiating voice call to ${phoneNumber}`);
-
     const voicePayload = {
-      phoneNumber: phoneNumber,
+      phoneNumber,
       agentId: 17561,
       provider: "edesy-ivr",
       variables: {
@@ -362,7 +409,6 @@ async function triggerVoiceCall(phoneNumber, leadData, companyId, leadId) {
         form_name: leadData.formName || "",
       },
     };
-
     const voiceResponse = await axios.post(
       "https://voice-agent.edesy.in/api/v1/calls/",
       voicePayload,
@@ -375,7 +421,6 @@ async function triggerVoiceCall(phoneNumber, leadData, companyId, leadId) {
         timeout: 15000,
       }
     );
-
     console.log(`[Voice] ✅ Voice call created successfully for ${phoneNumber}`);
     console.log(`[Voice] Response:`, JSON.stringify(voiceResponse.data, null, 2));
     return voiceResponse.data;
@@ -416,8 +461,7 @@ facebookApps.forEach((appConfig) => {
     console.log(`[${appConfig.name}] 📩 Webhook POST received`);
     console.log(`[${appConfig.name}] Request body preview:`, JSON.stringify(req.body, null, 2));
 
-    // Immediately return 200 so Facebook doesn't retry
-    res.sendStatus(200);
+    res.sendStatus(200); // ack Facebook immediately
 
     let mappedFields = null;
 
@@ -434,7 +478,6 @@ facebookApps.forEach((appConfig) => {
 
       log(`[${appConfig.name}] Processing lead: ${leadId}`);
 
-      // Enrich lead with automatic token refresh on 401
       const data = await enrichLeadWithTokenRefresh(leadId, appConfig);
 
       if (!data || !data.id) {
@@ -444,17 +487,14 @@ facebookApps.forEach((appConfig) => {
 
       log(`[${appConfig.name}] ✅ Successfully fetched lead data for: ${data.id}`);
 
-      // Extract raw fields from Facebook
       const fields = {};
       if (Array.isArray(data.field_data)) {
         data.field_data.forEach((f) => {
           if (f.name) fields[f.name] = f.values?.[0] || "";
         });
       }
-
       console.log(`[${appConfig.name}] Raw Facebook fields:`, JSON.stringify(fields, null, 2));
 
-      // ============ FIXED MAPPING (handles trailing ?) ============
       const spaceType = getField(
         fields,
         "what_type_of_space_do_you_need_interior_for_",
@@ -462,7 +502,6 @@ facebookApps.forEach((appConfig) => {
         "space_type",
         "spaceType"
       );
-
       const timeline = getField(
         fields,
         "when_are_you_planning_to_start_the_work_",
@@ -470,7 +509,6 @@ facebookApps.forEach((appConfig) => {
         "timeline",
         "start_time"
       );
-
       const budget = getField(
         fields,
         "what_is_your_estimated_budget_for_interiors_",
@@ -478,15 +516,12 @@ facebookApps.forEach((appConfig) => {
         "budget",
         "estimated_budget"
       );
-
       const fullName = getField(fields, "full_name", "name", "customer_name");
       const phone = getField(fields, "phone_number", "phone", "mobile_number");
       const email = getField(fields, "email", "email_address");
       const city = getField(fields, "city", "city_name");
       const postCode = getField(fields, "post_code", "zip_code", "postal_code");
       const message = getField(fields, "message", "comments", "additional_info");
-
-      // Main createdTime from Facebook
       const createdTime = data.created_time || new Date().toISOString();
 
       mappedFields = {
@@ -502,42 +537,19 @@ facebookApps.forEach((appConfig) => {
         form_name: data.formName || null,
         is_organic: data.is_organic || null,
         platform: "Facebook",
-        email,
-        full_name: fullName,
-        phone_number: phone,
-        city,
-        post_code: postCode,
-        spaceType,
-        timeline,
-        budget,
-        message,
-        source: "Facebook",
-        status: "new",
+        email, full_name: fullName, phone_number: phone, city,
+        post_code: postCode, spaceType, timeline, budget, message,
+        source: "Facebook", status: "new",
       };
 
       console.log(
         `[${appConfig.name}] Mapped → spaceType: "${spaceType}", timeline: "${timeline}", budget: "${budget}", createdTime: "${createdTime}"`
       );
 
-      // ============ CLEAN PAYLOAD ============
       const payload = {
         companyId: appConfig.companyid,
-
-        // Contact
-        name: fullName,
-        phone: phone,
-        email: email,
-
-        // Location
-        city: city,
-        postCode: postCode,
-
-        // Interior specific
-        spaceType: spaceType,
-        timeline: timeline,
-        budget: budget,
-
-        // Facebook details
+        name: fullName, phone, email, city, postCode,
+        spaceType, timeline, budget,
         source: "Facebook",
         campaign: mappedFields.campaign_name,
         campaignId: mappedFields.campaign_id,
@@ -548,20 +560,16 @@ facebookApps.forEach((appConfig) => {
         formName: mappedFields.form_name,
         formId: mappedFields.form_id,
         leadId: mappedFields.id,
-
-        // ===== MAIN createdTime =====
-        createdTime: createdTime,
-
+        createdTime,
         isOrganic: mappedFields.is_organic,
         platform: "Facebook",
         phoneVerified: "false",
         status: "new",
-        message: message,
+        message,
       };
 
       console.log(`[${appConfig.name}] 📤 Final payload:`, JSON.stringify(payload, null, 2));
 
-      // Save to Interior Hub API
       const apiUrl =
         "https://us-central1-kiran-interior-b7e9c.cloudfunctions.net/interiorhubleads/leads";
 
@@ -570,23 +578,16 @@ facebookApps.forEach((appConfig) => {
           headers: { "Content-Type": "application/json" },
           timeout: 15000,
         });
-
         const responseData = response.data;
         log(`[${appConfig.name}] ✅ Lead saved: ${responseData?.id || "success"}`);
         console.log(`[${appConfig.name}] API Response:`, JSON.stringify(responseData, null, 2));
 
-        // Voice call
         if (phone && phone.length > 5) {
           console.log(`[${appConfig.name}] 📞 Triggering voice call for ${phone}`);
           await triggerVoiceCall(
             phone,
             {
-              name: fullName,
-              email,
-              city,
-              spaceType,
-              timeline,
-              budget,
+              name: fullName, email, city, spaceType, timeline, budget,
               campaign: mappedFields.campaign_name,
               ad: mappedFields.ad_name,
               formName: mappedFields.form_name,
@@ -603,21 +604,12 @@ facebookApps.forEach((appConfig) => {
         }
       }
 
-      // Always send notification
       await sendNotification(
         appConfig.name,
-        {
-          name: fullName,
-          phone: phone,
-          postCode: postCode,
-          timeline: timeline,
-          budget: budget,
-          spaceType: spaceType,
-        },
+        { name: fullName, phone, postCode, timeline, budget, spaceType },
         appConfig.companyid
       );
 
-      // Call now (fire-and-forget)
       callNow(appConfig.numberId, appConfig.name, appConfig.companyid).catch((err) => {
         log(`[${appConfig.name}] Background call failed: ${err.message}`);
       });
@@ -650,11 +642,7 @@ app.get("/health", (req, res) => {
     apps: facebookApps.map((a) => a.name),
     tokenCache: facebookApps.map((a) => {
       const c = tokenCache.get(a.companyid);
-      return {
-        app: a.name,
-        hasToken: !!c,
-        ageMs: c ? Date.now() - c.fetchedAt : null,
-      };
+      return { app: a.name, hasToken: !!c, ageMs: c ? Date.now() - c.fetchedAt : null };
     }),
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),
@@ -664,7 +652,7 @@ app.get("/health", (req, res) => {
 app.get("/", (req, res) => {
   res.status(200).json({
     message: "Facebook Webhook Server is running",
-    version: "1.4.0",
+    version: "1.4.1",
     endpoints: {
       health: "/health",
       webhooks: facebookApps.map((a) => `/webhook/${a.name}`),
@@ -690,17 +678,7 @@ const server = app.listen(PORT, () => {
   console.log(`========================================\n`);
 });
 
-// Graceful shutdown
-process.on("SIGTERM", () => {
-  server.close(() => process.exit(0));
-});
-process.on("SIGINT", () => {
-  server.close(() => process.exit(0));
-});
-
-process.on("unhandledRejection", (reason) => {
-  console.error("Unhandled Rejection:", reason);
-});
-process.on("uncaughtException", (error) => {
-  console.error("Uncaught Exception:", error);
-});
+process.on("SIGTERM", () => server.close(() => process.exit(0)));
+process.on("SIGINT", () => server.close(() => process.exit(0)));
+process.on("unhandledRejection", (reason) => console.error("Unhandled Rejection:", reason));
+process.on("uncaughtException", (error) => console.error("Uncaught Exception:", error));
