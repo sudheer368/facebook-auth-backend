@@ -23,14 +23,14 @@ function log(message) {
 }
 
 // ---------------- FACEBOOK APP CONFIGS ----------------
-
-const SETTINGS_API_URL = "https://settingsapi-5xky4wiyxa-uc.a.run.app/get-settings/XxzeBoDcqsaB0gApMfySELG6c5a2";
+const SETTINGS_API_URL =
+  "https://settingsapi-5xky4wiyxa-uc.a.run.app/get-settings/XxzeBoDcqsaB0gApMfySELG6c5a2";
 
 async function fetchFacebookApps() {
   try {
     const res = await axios.get(SETTINGS_API_URL, { timeout: 10000 });
     const body = res.data;
-    // Normalize various possible shapes
+
     let apps = [];
     if (Array.isArray(body)) apps = body;
     else if (Array.isArray(body?.facebookApps)) apps = body.facebookApps;
@@ -40,7 +40,7 @@ async function fetchFacebookApps() {
     else if (Array.isArray(body?.data)) apps = body.data;
     else if (Array.isArray(body?.settings?.facebookApps)) apps = body.settings.facebookApps;
 
-    return apps.map(normalizeApp).filter(a => a.name && a.verifyToken);
+    return apps.map(normalizeApp).filter((a) => a.name && a.verifyToken);
   } catch (err) {
     console.error("Failed to fetch facebook settings:", err.message);
     return [];
@@ -58,9 +58,6 @@ function normalizeApp(raw) {
     companyid: raw.companyid || raw.companyId || raw.company_id || "",
   };
 }
-
-const facebookApps = await fetchFacebookApps();
-console.log(`📋 Loaded ${facebookApps.length} Facebook app(s)`);
 
 // ---------------- HELPER: Get field with or without trailing ? ----------------
 function getField(fields, ...possibleNames) {
@@ -186,9 +183,11 @@ async function sendNotification(appName, leadDetails = null, companyId) {
 
   const payload = {
     companyId: finalCompanyId,
-    title: `📢 📢 New Lead from ${appName} ${leadDetails.fullName}`,
+    title: `📢 📢 New Lead from ${appName} ${leadDetails?.name || ""}`.trim(),
     message: leadDetails
-      ? `pincode: ${leadDetails.postCode || "N/A"}, sttus: ${leadDetails.when_are_you_planning_to_start_the_work_ || "N/A"}, price: ${leadDetails.budget || "N/A"}`
+      ? `pincode: ${leadDetails.postCode || "N/A"}, sttus: ${
+          leadDetails.timeline || "N/A"
+        }, price: ${leadDetails.budget || "N/A"}`
       : `New Facebook lead from ${appName}`,
   };
 
@@ -289,308 +288,323 @@ async function triggerVoiceCall(phoneNumber, leadData, companyId, leadId) {
   }
 }
 
-// ---------------- WEBHOOKS ----------------
-facebookApps.forEach((appConfig) => {
-  console.log(`✅ Setting up webhook for: ${appConfig.name}`);
+// ---------------- MAIN (async wrapper — fixes ERR_AMBIGUOUS_MODULE_SYNTAX) ----------------
+async function main() {
+  const facebookApps = await fetchFacebookApps();
+  console.log(`📋 Loaded ${facebookApps.length} Facebook app(s)`);
 
-  // VERIFY ENDPOINT
-  app.get(`/webhook/${appConfig.name}`, (req, res) => {
-    const mode = req.query["hub.mode"];
-    const token = req.query["hub.verify_token"];
-    const challenge = req.query["hub.challenge"];
+  if (facebookApps.length === 0) {
+    console.warn(
+      "⚠️ No Facebook apps loaded from settings API — webhooks will NOT be registered."
+    );
+  }
 
-    console.log(`[${appConfig.name}] Webhook verification request received`);
-    console.log(`  mode: ${mode}, token: ${token}, challenge: ${challenge}`);
+  facebookApps.forEach((appConfig) => {
+    console.log(`✅ Setting up webhook for: ${appConfig.name}`);
 
-    if (mode === "subscribe" && token === appConfig.verifyToken) {
-      log(`[${appConfig.name}] ✅ Webhook verified`);
-      res.status(200).send(challenge);
-    } else {
-      console.log(`[${appConfig.name}] ❌ Verification failed`);
-      res.sendStatus(403);
-    }
-  });
+    // VERIFY ENDPOINT
+    app.get(`/webhook/${appConfig.name}`, (req, res) => {
+      const mode = req.query["hub.mode"];
+      const token = req.query["hub.verify_token"];
+      const challenge = req.query["hub.challenge"];
 
-  // RECEIVE ENDPOINT
-  app.post(`/webhook/${appConfig.name}`, async (req, res) => {
-    console.log(`[${appConfig.name}] 📩 Webhook POST received`);
-    console.log(`[${appConfig.name}] Request body preview:`, JSON.stringify(req.body, null, 2));
+      console.log(`[${appConfig.name}] Webhook verification request received`);
+      console.log(`  mode: ${mode}, token: ${token}, challenge: ${challenge}`);
 
-    // Immediately return 200
-    res.sendStatus(200);
-
-    let mappedFields = null;
-
-    try {
-      const entry = req.body?.entry?.[0];
-      const change = entry?.changes?.[0];
-      const value = change?.value;
-      const leadId = value?.leadgen_id || value?.lead_id || entry?.id;
-
-      if (!leadId || String(leadId).length < 5) {
-        log(`[${appConfig.name}] No valid lead ID found`);
-        return;
+      if (mode === "subscribe" && token === appConfig.verifyToken) {
+        log(`[${appConfig.name}] ✅ Webhook verified`);
+        res.status(200).send(challenge);
+      } else {
+        console.log(`[${appConfig.name}] ❌ Verification failed`);
+        res.sendStatus(403);
       }
+    });
 
-      log(`[${appConfig.name}] Processing lead: ${leadId}`);
+    // RECEIVE ENDPOINT
+    app.post(`/webhook/${appConfig.name}`, async (req, res) => {
+      console.log(`[${appConfig.name}] 📩 Webhook POST received`);
+      console.log(`[${appConfig.name}] Request body preview:`, JSON.stringify(req.body, null, 2));
 
-      const data = await enrichLeadData(leadId, appConfig.accessToken);
+      // Immediately return 200
+      res.sendStatus(200);
 
-      if (!data || !data.id) {
-        log(`[${appConfig.name}] ❌ Failed to fetch lead data for ID: ${leadId}`);
-        return;
-      }
-
-      log(`[${appConfig.name}] ✅ Successfully fetched lead data for: ${data.id}`);
-
-      // Extract raw fields from Facebook
-      const fields = {};
-      if (Array.isArray(data.field_data)) {
-        data.field_data.forEach((f) => {
-          if (f.name) fields[f.name] = f.values?.[0] || "";
-        });
-      }
-
-      console.log(`[${appConfig.name}] Raw Facebook fields:`, JSON.stringify(fields, null, 2));
-
-      // ============ FIXED MAPPING (handles trailing ?) ============
-      const spaceType = getField(
-        fields,
-        "what_type_of_space_do_you_need_interior_for_",
-        "what_type_of_space_do_you_need_interior_for_?",
-        "space_type",
-        "spaceType"
-      );
-
-      const timeline = getField(
-        fields,
-        "when_are_you_planning_to_start_the_work_",
-        "when_are_you_planning_to_start_the_work_?",
-        "timeline",
-        "start_time"
-      );
-
-      const budget = getField(
-        fields,
-        "what_is_your_estimated_budget_for_interiors_",
-        "what_is_your_estimated_budget_for_interiors_?",
-        "budget",
-        "estimated_budget"
-      );
-
-      const fullName = getField(fields, "full_name", "name", "customer_name");
-      const phone = getField(fields, "phone_number", "phone", "mobile_number");
-      const email = getField(fields, "email", "email_address");
-      const city = getField(fields, "city", "city_name");
-      const postCode = getField(fields, "post_code", "zip_code", "postal_code");
-      const message = getField(fields, "message", "comments", "additional_info");
-
-      // Main createdTime from Facebook
-      const createdTime = data.created_time || new Date().toISOString();
-
-      mappedFields = {
-        id: data.id,
-        created_time: createdTime,
-        ad_id: data.ad_id || null,
-        ad_name: data.adName || null,
-        adset_id: data.adset_id || null,
-        adset_name: data.adsetName || null,
-        campaign_id: data.campaign_id || null,
-        campaign_name: data.campaignName || null,
-        form_id: data.form_id || null,
-        form_name: data.formName || null,
-        is_organic: data.is_organic || null,
-        platform: "Facebook",
-        email,
-        full_name: fullName,
-        phone_number: phone,
-        city,
-        post_code: postCode,
-        spaceType,
-        timeline,
-        budget,
-        message,
-        source: "Facebook",
-        status: "new",
-      };
-
-      console.log(
-        `[${appConfig.name}] Mapped → spaceType: "${spaceType}", timeline: "${timeline}", budget: "${budget}", createdTime: "${createdTime}"`
-      );
-
-      // ============ CLEAN PAYLOAD (createdTime is main field, no metaData) ============
-      const payload = {
-        companyId: appConfig.companyid,
-
-        // Contact
-        name: fullName,
-        phone: phone,
-        email: email,
-
-        // Location
-        city: city,
-        postCode: postCode,
-
-        // Interior specific
-        spaceType: spaceType,
-        timeline: timeline,
-        budget: budget,
-
-        // Facebook details
-        source: "Facebook",
-        campaign: mappedFields.campaign_name,
-        campaignId: mappedFields.campaign_id,
-        adSet: mappedFields.adset_name,
-        adSetId: mappedFields.adset_id,
-        ad: mappedFields.ad_name,
-        adId: mappedFields.ad_id,
-        formName: mappedFields.form_name,
-        formId: mappedFields.form_id,
-        leadId: mappedFields.id,
-
-        // ===== MAIN createdTime =====
-        createdTime: createdTime,
-
-        isOrganic: mappedFields.is_organic,
-        platform: "Facebook",
-        phoneVerified: "false",
-        status: "new",
-        message: message,
-      };
-
-      console.log(`[${appConfig.name}] 📤 Final payload:`, JSON.stringify(payload, null, 2));
-
-      // Save to Interior Hub API
-      const apiUrl =
-        "https://us-central1-kiran-interior-b7e9c.cloudfunctions.net/interiorhubleads/leads";
+      let mappedFields = null;
 
       try {
-        const response = await axios.post(apiUrl, payload, {
-          headers: { "Content-Type": "application/json" },
-          timeout: 15000,
-        });
+        const entry = req.body?.entry?.[0];
+        const change = entry?.changes?.[0];
+        const value = change?.value;
+        const leadId = value?.leadgen_id || value?.lead_id || entry?.id;
 
-        const responseData = response.data;
-        log(`[${appConfig.name}] ✅ Lead saved: ${responseData?.id || "success"}`);
-        console.log(`[${appConfig.name}] API Response:`, JSON.stringify(responseData, null, 2));
-
-        // Voice call
-        if (phone && phone.length > 5) {
-          console.log(`[${appConfig.name}] 📞 Triggering voice call for ${phone}`);
-          await triggerVoiceCall(
-            phone,
-            {
-              name: fullName,
-              email,
-              city,
-              spaceType,
-              timeline,
-              budget,
-              campaign: mappedFields.campaign_name,
-              ad: mappedFields.ad_name,
-              formName: mappedFields.form_name,
-            },
-            appConfig.companyid,
-            responseData?.id || ""
-          );
+        if (!leadId || String(leadId).length < 5) {
+          log(`[${appConfig.name}] No valid lead ID found`);
+          return;
         }
-      } catch (err) {
-        log(`[${appConfig.name}] ❌ API save failed: ${err.message}`);
-        if (err.response) {
-          console.error(`[${appConfig.name}] API Status: ${err.response.status}`);
-          console.error(`[${appConfig.name}] API Data:`, JSON.stringify(err.response.data, null, 2));
-        }
-      }
 
-      // Always send notification
-      await sendNotification(
-        appConfig.name,
-        {
+        log(`[${appConfig.name}] Processing lead: ${leadId}`);
+
+        const data = await enrichLeadData(leadId, appConfig.accessToken);
+
+        if (!data || !data.id) {
+          log(`[${appConfig.name}] ❌ Failed to fetch lead data for ID: ${leadId}`);
+          return;
+        }
+
+        log(`[${appConfig.name}] ✅ Successfully fetched lead data for: ${data.id}`);
+
+        const fields = {};
+        if (Array.isArray(data.field_data)) {
+          data.field_data.forEach((f) => {
+            if (f.name) fields[f.name] = f.values?.[0] || "";
+          });
+        }
+
+        console.log(`[${appConfig.name}] Raw Facebook fields:`, JSON.stringify(fields, null, 2));
+
+        // ============ FIXED MAPPING (handles trailing ?) ============
+        const spaceType = getField(
+          fields,
+          "what_type_of_space_do_you_need_interior_for_",
+          "what_type_of_space_do_you_need_interior_for_?",
+          "space_type",
+          "spaceType"
+        );
+
+        const timeline = getField(
+          fields,
+          "when_are_you_planning_to_start_the_work_",
+          "when_are_you_planning_to_start_the_work_?",
+          "timeline",
+          "start_time"
+        );
+
+        const budget = getField(
+          fields,
+          "what_is_your_estimated_budget_for_interiors_",
+          "what_is_your_estimated_budget_for_interiors_?",
+          "budget",
+          "estimated_budget"
+        );
+
+        const fullName = getField(fields, "full_name", "name", "customer_name");
+        const phone = getField(fields, "phone_number", "phone", "mobile_number");
+        const email = getField(fields, "email", "email_address");
+        const city = getField(fields, "city", "city_name");
+        const postCode = getField(fields, "post_code", "zip_code", "postal_code");
+        const message = getField(fields, "message", "comments", "additional_info");
+
+        const createdTime = data.created_time || new Date().toISOString();
+
+        mappedFields = {
+          id: data.id,
+          created_time: createdTime,
+          ad_id: data.ad_id || null,
+          ad_name: data.adName || null,
+          adset_id: data.adset_id || null,
+          adset_name: data.adsetName || null,
+          campaign_id: data.campaign_id || null,
+          campaign_name: data.campaignName || null,
+          form_id: data.form_id || null,
+          form_name: data.formName || null,
+          is_organic: data.is_organic || null,
+          platform: "Facebook",
+          email,
+          full_name: fullName,
+          phone_number: phone,
+          city,
+          post_code: postCode,
+          spaceType,
+          timeline,
+          budget,
+          message,
+          source: "Facebook",
+          status: "new",
+        };
+
+        console.log(
+          `[${appConfig.name}] Mapped → spaceType: "${spaceType}", timeline: "${timeline}", budget: "${budget}", createdTime: "${createdTime}"`
+        );
+
+        const payload = {
+          companyId: appConfig.companyid,
+
+          // Contact
           name: fullName,
           phone: phone,
+          email: email,
+
+          // Location
+          city: city,
           postCode: postCode,
+
+          // Interior specific
+          spaceType: spaceType,
           timeline: timeline,
           budget: budget,
-          spaceType: spaceType,
-        },
-        appConfig.companyid
-      );
 
-      // Call now (background)
-      callNow(appConfig.numberId, appConfig.name, appConfig.companyid).catch((err) => {
-        log(`[${appConfig.name}] Background call failed: ${err.message}`);
-      });
-    } catch (e) {
-      log(`[${appConfig.name}] ❌ Error processing webhook: ${e.message}`);
-      console.error(`[${appConfig.name}] Error stack:`, e.stack);
+          // Facebook details
+          source: "Facebook",
+          campaign: mappedFields.campaign_name,
+          campaignId: mappedFields.campaign_id,
+          adSet: mappedFields.adset_name,
+          adSetId: mappedFields.adset_id,
+          ad: mappedFields.ad_name,
+          adId: mappedFields.ad_id,
+          formName: mappedFields.form_name,
+          formId: mappedFields.form_id,
+          leadId: mappedFields.id,
 
-      if (mappedFields) {
+          // ===== MAIN createdTime =====
+          createdTime: createdTime,
+
+          isOrganic: mappedFields.is_organic,
+          platform: "Facebook",
+          phoneVerified: "false",
+          status: "new",
+          message: message,
+        };
+
+        console.log(`[${appConfig.name}] 📤 Final payload:`, JSON.stringify(payload, null, 2));
+
+        const apiUrl =
+          "https://us-central1-kiran-interior-b7e9c.cloudfunctions.net/interiorhubleads/leads";
+
+        try {
+          const response = await axios.post(apiUrl, payload, {
+            headers: { "Content-Type": "application/json" },
+            timeout: 15000,
+          });
+
+          const responseData = response.data;
+          log(`[${appConfig.name}] ✅ Lead saved: ${responseData?.id || "success"}`);
+          console.log(`[${appConfig.name}] API Response:`, JSON.stringify(responseData, null, 2));
+
+          if (phone && phone.length > 5) {
+            console.log(`[${appConfig.name}] 📞 Triggering voice call for ${phone}`);
+            await triggerVoiceCall(
+              phone,
+              {
+                name: fullName,
+                email,
+                city,
+                spaceType,
+                timeline,
+                budget,
+                campaign: mappedFields.campaign_name,
+                ad: mappedFields.ad_name,
+                formName: mappedFields.form_name,
+              },
+              appConfig.companyid,
+              responseData?.id || ""
+            );
+          }
+        } catch (err) {
+          log(`[${appConfig.name}] ❌ API save failed: ${err.message}`);
+          if (err.response) {
+            console.error(`[${appConfig.name}] API Status: ${err.response.status}`);
+            console.error(
+              `[${appConfig.name}] API Data:`,
+              JSON.stringify(err.response.data, null, 2)
+            );
+          }
+        }
+
         await sendNotification(
           appConfig.name,
           {
-            name: mappedFields.full_name,
-            phone: mappedFields.phone_number,
-            postCode: mappedFields.post_code,
-            timeline: mappedFields.timeline,
-            budget: mappedFields.budget,
-            spaceType: mappedFields.spaceType,
+            name: fullName,
+            phone: phone,
+            postCode: postCode,
+            timeline: timeline,
+            budget: budget,
+            spaceType: spaceType,
           },
           appConfig.companyid
         );
+
+        callNow(appConfig.numberId, appConfig.name, appConfig.companyid).catch((err) => {
+          log(`[${appConfig.name}] Background call failed: ${err.message}`);
+        });
+      } catch (e) {
+        log(`[${appConfig.name}] ❌ Error processing webhook: ${e.message}`);
+        console.error(`[${appConfig.name}] Error stack:`, e.stack);
+
+        if (mappedFields) {
+          await sendNotification(
+            appConfig.name,
+            {
+              name: mappedFields.full_name,
+              phone: mappedFields.phone_number,
+              postCode: mappedFields.post_code,
+              timeline: mappedFields.timeline,
+              budget: mappedFields.budget,
+              spaceType: mappedFields.spaceType,
+            },
+            appConfig.companyid
+          );
+        }
       }
+    });
+  });
+
+  // ---------------- HEALTH CHECK ----------------
+  app.get("/health", (req, res) => {
+    res.status(200).json({
+      status: "healthy",
+      apps: facebookApps.map((a) => a.name),
+      timestamp: new Date().toISOString(),
+      uptime: process.uptime(),
+    });
+  });
+
+  app.get("/", (req, res) => {
+    res.status(200).json({
+      message: "Facebook Webhook Server is running",
+      version: "1.3.0",
+      endpoints: {
+        health: "/health",
+        webhooks: facebookApps.map((a) => `/webhook/${a.name}`),
+      },
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // ---------------- ERROR HANDLING ----------------
+  app.use((err, req, res, next) => {
+    console.error("Global error handler:", err);
+    res.status(500).json({ error: "Internal server error", message: err.message });
+  });
+
+  // ---------------- RUN SERVER ----------------
+  const PORT = process.env.PORT || 3000;
+  const server = app.listen(PORT, () => {
+    console.log(`\n========================================`);
+    console.log(`🚀 Server running on port ${PORT}`);
+    if (facebookApps[0]) {
+      console.log(`📋 Webhook: /webhook/${facebookApps[0].name}`);
     }
+    console.log(`✅ Health: /health`);
+    console.log(`========================================\n`);
   });
-});
 
-// ---------------- HEALTH CHECK ----------------
-app.get("/health", (req, res) => {
-  res.status(200).json({
-    status: "healthy",
-    apps: facebookApps.map((a) => a.name),
-    timestamp: new Date().toISOString(),
-    uptime: process.uptime(),
+  process.on("SIGTERM", () => {
+    server.close(() => process.exit(0));
   });
-});
-
-app.get("/", (req, res) => {
-  res.status(200).json({
-    message: "Facebook Webhook Server is running",
-    version: "1.3.0",
-    endpoints: {
-      health: "/health",
-      webhooks: facebookApps.map((a) => `/webhook/${a.name}`),
-    },
-    timestamp: new Date().toISOString(),
+  process.on("SIGINT", () => {
+    server.close(() => process.exit(0));
   });
-});
+}
 
-// ---------------- ERROR HANDLING ----------------
-app.use((err, req, res, next) => {
-  console.error("Global error handler:", err);
-  res.status(500).json({ error: "Internal server error", message: err.message });
-});
-
-// ---------------- RUN SERVER ----------------
-const PORT = process.env.PORT || 3000;
-const server = app.listen(PORT, () => {
-  console.log(`\n========================================`);
-  console.log(`🚀 Server running on port ${PORT}`);
-  console.log(`📋 Webhook: /webhook/${facebookApps[0].name}`);
-  console.log(`✅ Health: /health`);
-  console.log(`========================================\n`);
-});
-
-// Graceful shutdown
-process.on("SIGTERM", () => {
-  server.close(() => process.exit(0));
-});
-process.on("SIGINT", () => {
-  server.close(() => process.exit(0));
-});
-
+// ---------------- GLOBAL PROCESS HANDLERS ----------------
 process.on("unhandledRejection", (reason) => {
   console.error("Unhandled Rejection:", reason);
 });
 process.on("uncaughtException", (error) => {
   console.error("Uncaught Exception:", error);
+});
+
+// ---------------- BOOT ----------------
+main().catch((err) => {
+  console.error("❌ Fatal startup error:", err);
+  process.exit(1);
 });
